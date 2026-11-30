@@ -219,3 +219,12 @@ distribution's own signing key): a Cisco package fails with rc 1.
   DEV key ("No binding signature"), so a DEV-signed XR7 build would fail at key
   import. Release images use the REL key, which imports fine.
 - `--docker` mode (it builds its own container and does not use the kit).
+
+## License
+
+BSD 3-Clause; see [LICENSE](LICENSE).
+[`patches/gisobuild-0388af2-rpm-sequoia-signatures.diff`](patches/gisobuild-0388af2-rpm-sequoia-signatures.diff)
+modifies Cisco's gisobuild, which is under its own BSD 3-Clause license
+(Copyright Cisco Systems, Inc. and its affiliates). `wheels/` contains
+[defusedxml](https://github.com/tiran/defusedxml) 0.7.1, under the Python Software
+Foundation License.
