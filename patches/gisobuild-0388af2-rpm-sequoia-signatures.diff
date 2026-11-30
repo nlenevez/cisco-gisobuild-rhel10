@@ -1,0 +1,443 @@
+diff -ruN a/src/lnt/builder/_coordinate.py b/src/lnt/builder/_coordinate.py
+--- a/src/lnt/builder/_coordinate.py
++++ b/src/lnt/builder/_coordinate.py
+@@ -1081,7 +1081,7 @@
+ 
+     rpm = ""
+     for _rpm in rpms:
+-        rpm_output = subprocs.execute(["rpm", "-ql", _rpm])[0]
++        rpm_output = subprocs.execute(["rpm", "--nosignature", "-ql", _rpm])[0]
+         if sim_cfg_file in rpm_output:
+             rpm = _rpm
+             break
+diff -ruN a/src/lnt/builder/_gpgverify.py b/src/lnt/builder/_gpgverify.py
+--- a/src/lnt/builder/_gpgverify.py
++++ b/src/lnt/builder/_gpgverify.py
+@@ -0,0 +1,235 @@
++# -----------------------------------------------------------------------------
++# Licensed under the same BSD 3-Clause License as the rest of gisobuild.
++# -----------------------------------------------------------------------------
++
++"""
++Verify an RPM header signature with gpgv.
++
++rpm built against rpm-sequoia (RHEL 10, Debian 13 and others) refuses to
++parse the OpenPGP signatures on IOS-XR RPMs because their MPIs are not
++minimally encoded ("Malformed MPI: leading bit is not set",
++https://github.com/rpm-software-management/rpm/issues/2351). The signatures
++themselves are valid: GnuPG verifies them against the same key.
++
++This module is only used as a fallback when rpm fails with that specific
++parse error. It verifies the RSA header signature (RPMSIGTAG_RSA, tag 268)
++over the package's main header with gpgv. The caller must separately have
++rpm verify the package digests: the signed main header records the payload
++digest, so the two checks together cover the whole package.
++"""
++
++__all__ = (
++    "GpgVerifyError",
++    "is_unparseable_signature_output",
++    "verify_header_signature",
++)
++
++import base64
++import logging
++import os
++import pathlib
++import shutil
++import struct
++import subprocess
++import tempfile
++from typing import BinaryIO, Dict, Tuple
++
++_logger = logging.getLogger(__name__)
++
++# rpm-sequoia's error for the non-conformant signature encoding refers to
++# this issue. Only this error triggers the fallback.
++_UNPARSEABLE_SIGNATURE_MARKER = "rpm-software-management/rpm/issues/2351"
++
++_HEADER_MAGIC = b"\x8e\xad\xe8"
++_LEAD_SIZE = 96
++_RPMSIGTAG_RSA = 268
++# Bound on any single header, to reject a corrupt index early.
++_MAX_HEADER_SIZE = 256 * 1024 * 1024
++
++# gpgv VALIDSIG fields: public-key algorithm 1 is RSA, hash algorithm 8 is
++# SHA256 (RFC 4880 section 9).
++_PUBKEY_ALGO_RSA = "1"
++_HASH_ALGO_SHA256 = "8"
++
++
++class GpgVerifyError(Exception):
++    """Error verifying a header signature with gpgv."""
++
++
++def is_unparseable_signature_output(output: str) -> bool:
++    """
++    Return whether rpm output is the rpm-sequoia signature parse error.
++
++    :param output:
++        Combined stdout/stderr from rpm.
++
++    """
++    return _UNPARSEABLE_SIGNATURE_MARKER in output
++
++
++def _read_header(
++    f: BinaryIO, offset: int
++) -> Tuple[Dict[int, Tuple[int, int]], int]:
++    """
++    Read an RPM header structure starting at offset.
++
++    :return:
++        Mapping of tag to (absolute data offset, count), and the offset of
++        the end of the header.
++
++    """
++    f.seek(offset)
++    intro = f.read(16)
++    if len(intro) != 16 or intro[:3] != _HEADER_MAGIC:
++        raise GpgVerifyError(f"No RPM header magic at offset {offset}")
++    n_entries, data_size = struct.unpack(">II", intro[8:16])
++    index_size = 16 * n_entries
++    if index_size + data_size > _MAX_HEADER_SIZE:
++        raise GpgVerifyError(f"Implausible RPM header size at {offset}")
++    index = f.read(index_size)
++    if len(index) != index_size:
++        raise GpgVerifyError("Truncated RPM header index")
++    store = offset + 16 + index_size
++    tags = {}
++    for i in range(n_entries):
++        tag, _type, data_off, count = struct.unpack(
++            ">IIiI", index[16 * i : 16 * i + 16]
++        )
++        if data_off < 0 or data_off > data_size:
++            raise GpgVerifyError("RPM header index out of range")
++        tags[tag] = (store + data_off, count)
++    return tags, store + data_size
++
++
++def _extract_signature_and_header(
++    pkg_path: pathlib.Path,
++) -> Tuple[bytes, bytes]:
++    """
++    Return the RSA header signature packet and the main header bytes.
++
++    The RSA header signature is computed over the main header exactly as
++    stored in the package (magic through end of data store).
++
++    """
++    with open(pkg_path, "rb") as f:
++        sig_tags, sig_end = _read_header(f, _LEAD_SIZE)
++        if _RPMSIGTAG_RSA not in sig_tags:
++            raise GpgVerifyError("Package has no RSA header signature")
++        sig_off, sig_len = sig_tags[_RPMSIGTAG_RSA]
++        if sig_off + sig_len > sig_end:
++            raise GpgVerifyError("RSA header signature out of range")
++        # The main header is aligned to 8 bytes after the signature header.
++        main_off = sig_end + (-sig_end % 8)
++        _, main_end = _read_header(f, main_off)
++        f.seek(sig_off)
++        signature = f.read(sig_len)
++        f.seek(main_off)
++        header = f.read(main_end - main_off)
++    if len(signature) != sig_len or len(header) != main_end - main_off:
++        raise GpgVerifyError("Truncated package")
++    return signature, header
++
++
++def _dearmor(armored_key: str) -> bytes:
++    """Convert an ASCII-armored OpenPGP public key block to binary."""
++    lines = [line.strip() for line in armored_key.strip().splitlines()]
++    try:
++        start = lines.index("-----BEGIN PGP PUBLIC KEY BLOCK-----")
++    except ValueError as error:
++        raise GpgVerifyError("Key is not an armored public key") from error
++    body = []
++    in_headers = True
++    for line in lines[start + 1 :]:
++        if line.startswith("-----END"):
++            break
++        if in_headers:
++            if not line:
++                in_headers = False
++            elif ":" not in line:
++                # No armor headers: this line is already base64 data.
++                in_headers = False
++                body.append(line)
++            continue
++        if line.startswith("="):
++            # CRC24 checksum line
++            break
++        body.append(line)
++    if not body:
++        raise GpgVerifyError("Empty key block")
++    return base64.b64decode("".join(body))
++
++
++def verify_header_signature(pkg_path: pathlib.Path, armored_key: str) -> None:
++    """
++    Verify the package's RSA/SHA256 header signature with gpgv.
++
++    :param pkg_path:
++        The package to verify.
++
++    :param armored_key:
++        The ASCII-armored public key the package must be signed with.
++
++    :raises GpgVerifyError:
++        If the signature is not a valid RSA/SHA256 signature by the key, or
++        it could not be checked.
++
++    """
++    gpgv = shutil.which("gpgv") or shutil.which("gpgv2")
++    if gpgv is None:
++        raise GpgVerifyError("gpgv not found (install gnupg2)")
++
++    signature, header = _extract_signature_and_header(pkg_path)
++    keyring_data = _dearmor(armored_key)
++
++    with tempfile.TemporaryDirectory(prefix="giso_gpgv_") as tmp:
++        keyring = os.path.join(tmp, "key.gpg")
++        sig_file = os.path.join(tmp, "header.sig")
++        data_file = os.path.join(tmp, "header.bin")
++        for path, data in (
++            (keyring, keyring_data),
++            (sig_file, signature),
++            (data_file, header),
++        ):
++            with open(path, "wb") as f:
++                f.write(data)
++        proc = subprocess.run(
++            [
++                gpgv,
++                "--homedir",
++                tmp,
++                "--status-fd",
++                "1",
++                "--keyring",
++                keyring,
++                sig_file,
++                data_file,
++            ],
++            stdout=subprocess.PIPE,
++            stderr=subprocess.PIPE,
++            check=False,
++        )
++
++    status = proc.stdout.decode("utf-8", "replace").splitlines()
++    valid = [
++        line.split()
++        for line in status
++        if line.startswith("[GNUPG:] VALIDSIG ")
++    ]
++    if proc.returncode != 0 or len(valid) != 1:
++        raise GpgVerifyError(
++            "gpgv did not verify the header signature: "
++            + proc.stderr.decode("utf-8", "replace").strip()
++        )
++    fields = valid[0]
++    if len(fields) < 10 or (fields[8], fields[9]) != (
++        _PUBKEY_ALGO_RSA,
++        _HASH_ALGO_SHA256,
++    ):
++        raise GpgVerifyError(
++            "Header signature is not RSA/SHA256: " + " ".join(fields)
++        )
++    _logger.debug(
++        "gpgv verified RSA/SHA256 header signature of %s by %s",
++        pkg_path,
++        fields[2],
++    )
+diff -ruN a/src/lnt/builder/_pkgchecks.py b/src/lnt/builder/_pkgchecks.py
+--- a/src/lnt/builder/_pkgchecks.py
++++ b/src/lnt/builder/_pkgchecks.py
+@@ -43,7 +43,14 @@
+ import tempfile
+ from typing import Iterator, List, Mapping, Optional, Sequence, Set, Union
+ 
+-from . import _blocks, _isoformat, _multiprocessing, _packages, _runrpm
++from . import (
++    _blocks,
++    _gpgverify,
++    _isoformat,
++    _multiprocessing,
++    _packages,
++    _runrpm,
++)
+ 
+ _logger = logging.getLogger(__name__)
+ 
+@@ -227,10 +234,82 @@
+     return None
+ 
+ 
++# Digest lines "rpm -Kv --nosignature" must report as OK before the gpgv
++# fallback accepts a package. The payload digest is recorded in the signed
++# main header, so with the header signature verified this covers the payload.
++_REQUIRED_DIGESTS = ("Header SHA256 digest", "Payload SHA256 digest")
++
++
++def _digests_ok(output: str) -> bool:
++    """
++    Return whether "rpm -Kv --nosignature" output shows all digests OK.
++
++    :param output:
++        Output from the rpm command: the package path, then one line per
++        digest.
++
++    """
++    results = {}
++    for line in output.splitlines()[1:]:
++        name, sep, result = line.strip().partition(": ")
++        if sep:
++            results[name] = result
++    return (
++        bool(results)
++        and all(result == "OK" for result in results.values())
++        and all(results.get(name) == "OK" for name in _REQUIRED_DIGESTS)
++    )
++
++
++def _verify_unparseable_signature(
++    pkg_path: pathlib.Path, db_dir: pathlib.Path, key: str
++) -> bool:
++    """
++    Verify a package whose signature rpm cannot parse.
++
++    rpm built against rpm-sequoia rejects the non-minimal MPI encoding in
++    IOS-XR package signatures (rpm-software-management/rpm#2351). Verify the
++    header signature with gpgv instead and have rpm check the digests.
++
++    :param pkg_path:
++        The package to verify.
++
++    :param db_dir:
++        Directory to use as an RPM database.
++
++    :param key:
++        The armored public key the package must be signed with.
++
++    :returns:
++        True if both the header signature and all digests verify.
++
++    """
++    try:
++        digests = _runrpm.check_digests(db_dir, pkg_path)
++    except _runrpm.CheckSignatureError as error:
++        _logger.warning(
++            "Digest check failed for %s: %s", pkg_path, error.exc.output
++        )
++        return False
++    if not _digests_ok(str(digests)):
++        _logger.warning("Digests not all OK for %s: %s", pkg_path, digests)
++        return False
++    try:
++        _gpgverify.verify_header_signature(pkg_path, key)
++    except (_gpgverify.GpgVerifyError, OSError) as error:
++        _logger.warning("gpgv check failed for %s: %s", pkg_path, error)
++        return False
++    _logger.debug(
++        "Verified %s with gpgv (rpm cannot parse its signature)", pkg_path
++    )
++    return True
++
++
+ def _pkg_has_invalid_signature(
+     pkg: _packages.Package,
+     pkg_to_file: Mapping[_packages.Package, pathlib.Path],
+     db_dir: pathlib.Path,
++    key: str,
+ ) -> Optional[_packages.Package]:
+     """
+     Check if the given package has an invalid signature.
+@@ -244,6 +323,9 @@
+     :param db_dir
+         Directory to use as an RPM database.
+ 
++    :param key
++        The armored public key imported into the RPM database.
++
+     :returns:
+         'pkg' if the package has an invalid signature, None otherwise.
+     """
+@@ -252,7 +334,14 @@
+     _logger.debug("Verifying signature for %s", str(pkg_path))
+     try:
+         output = _runrpm.check_signature(db_dir, pkg_path)
+-    except _runrpm.CheckSignatureError:
++    except _runrpm.CheckSignatureError as error:
++        # If rpm could not parse the signature at all (rpm-sequoia and the
++        # IOS-XR signature encoding), verify it with gpgv instead. Any other
++        # failure is a signature failure.
++        if _gpgverify.is_unparseable_signature_output(
++            str(error.exc.output)
++        ) and _verify_unparseable_signature(pkg_path, db_dir, key):
++            return None
+         # If the command fails then add the package as a failure
+         return pkg
+     else:
+@@ -321,6 +410,7 @@
+                 _pkg_has_invalid_signature,
+                 pkg_to_file=pkg_to_file,
+                 db_dir=db_dir,
++                key=key,
+             ),
+             sorted(pkgs, key=str),
+         )
+diff -ruN a/src/lnt/builder/_runrpm.py b/src/lnt/builder/_runrpm.py
+--- a/src/lnt/builder/_runrpm.py
++++ b/src/lnt/builder/_runrpm.py
+@@ -37,6 +37,7 @@
+     "CheckSignatureError",
+     "ImportSignatureKeyError",
+     "QueryFormatError",
++    "check_digests",
+     "check_install",
+     "check_signature",
+     "import_key",
+@@ -251,6 +252,32 @@
+         functools.partial(CheckSignatureError, pkg_path),
+     )
+ 
++
++def check_digests(db_dir: pathlib.Path, pkg_path: pathlib.Path) -> str:
++    """
++    Check the digests of the given package, without checking signatures.
++
++    Used alongside a separate header signature check when rpm cannot parse
++    the package's signature (see _gpgverify).
++
++    :param db_dir:
++        Path to directory of the RPM database.
++
++    :param pkg_path:
++        Path to the package to check.
++
++    :raises CheckSignatureError:
++        If the rpm command errors, including on any digest mismatch.
++
++    :return:
++        The output from the rpm command.
++
++    """
++    return _run_rpm(
++        ["--dbpath", str(db_dir), "-Kv", "--nosignature", str(pkg_path)],
++        functools.partial(CheckSignatureError, pkg_path),
++    )
++
+ 
+ def check_install(db_dir: pathlib.Path, pkgs: Sequence[pathlib.Path]) -> str:
+     """
+diff -ruN a/src/lnt/tools/_isodiff.py b/src/lnt/tools/_isodiff.py
+--- a/src/lnt/tools/_isodiff.py
++++ b/src/lnt/tools/_isodiff.py
+@@ -162,7 +162,7 @@
+     qf = "[%{FILENAMES}\t%{FILESIZES}\t%{FILEMODES:perms}\n]"
+     try:
+         output = subprocess.check_output(
+-            ["rpm", "-qp", "--qf", qf, rpm],
++            ["rpm", "--nosignature", "-qp", "--qf", qf, rpm],
+             stderr=subprocess.DEVNULL,
+             encoding="utf-8",
+         )

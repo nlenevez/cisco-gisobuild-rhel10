@@ -1,0 +1,113 @@
+#!/usr/bin/python3
+"""rpm wrapper for gisobuild on rpm-sequoia hosts (RHEL 10).
+
+Cisco IOS-XR RPM signatures use non-conformant MPI encoding that rpm-sequoia
+refuses to parse (rpm-software-management/rpm#2351). Queries get --nosignature
+(they only read metadata; digests are still checked). For -K/--checksig, when
+rpm fails with that parse error, the header signature is verified with gpgv
+against the keys imported into the same --dbpath, and the package's digests
+are verified by rpm itself. Everything else is passed to /usr/bin/rpm.
+"""
+import os
+import re
+import struct
+import subprocess
+import sys
+import tempfile
+
+RPM = '/usr/bin/rpm'
+ISSUE = 'rpm-software-management/rpm/issues/2351'
+
+
+def run(args):
+    p = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    return p.returncode, p.stdout.decode('utf-8', 'replace')
+
+
+def header_signature(path):
+    with open(path, 'rb') as f:
+        data = f.read(64 << 20)
+
+    def header(off):
+        if data[off:off + 3] != b'\x8e\xad\xe8':
+            raise ValueError('no rpm header')
+        n, size = struct.unpack('>II', data[off + 8:off + 16])
+        store = off + 16 + 16 * n
+        tags = {}
+        for i in range(n):
+            tag, _, o, cnt = struct.unpack('>IIiI', data[off + 16 + 16 * i:off + 32 + 16 * i])
+            tags[tag] = (store + o, cnt)
+        return tags, store + size
+
+    sig, end = header(96)
+    main = end + (-end % 8)
+    _, main_end = header(main)
+    if 268 not in sig:
+        raise ValueError('no RSA header signature')
+    o, cnt = sig[268]
+    return data[o:o + cnt], data[main:main_end]
+
+
+def verify(dbopts, pkg):
+    rc, digests = run([RPM, *dbopts, '-Kv', '--nosignature', pkg])
+    lines = [l for l in digests.splitlines()[1:] if l.strip()]
+    if rc != 0 or not lines or any(not l.rstrip().endswith(': OK') for l in lines):
+        return None
+    rc, keys = run([RPM, *dbopts, '-q', 'gpg-pubkey', '--qf', '%{DESCRIPTION}\n'])
+    blocks = re.findall(r'-----BEGIN PGP PUBLIC KEY BLOCK-----.*?-----END PGP PUBLIC KEY BLOCK-----', keys, re.S)
+    if rc != 0 or not blocks:
+        return None
+    try:
+        sig, hdr = header_signature(pkg)
+    except (OSError, ValueError):
+        return None
+    with tempfile.TemporaryDirectory() as tmp:
+        ring = os.path.join(tmp, 'keys.gpg')
+        with open(ring, 'wb') as out:
+            for block in blocks:
+                p = subprocess.run(['gpg', '--homedir', tmp, '--batch', '--dearmor'], input=block.encode(),
+                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                if p.returncode == 0:
+                    out.write(p.stdout)
+        for name, blob in (('s', sig), ('h', hdr)):
+            with open(os.path.join(tmp, name), 'wb') as f:
+                f.write(blob)
+        p = subprocess.run(['gpgv', '--homedir', tmp, '--status-fd', '1', '--keyring', ring,
+                            os.path.join(tmp, 's'), os.path.join(tmp, 'h')],
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    valid = [l.split() for l in p.stdout.decode().splitlines() if l.startswith('[GNUPG:] VALIDSIG ')]
+    if p.returncode != 0 or len(valid) != 1 or valid[0][8] != '1' or valid[0][9] != '8':
+        return None
+    keyid = valid[0][2][-8:].lower()
+    return '%s:\n    Header V4 RSA/SHA256 Signature, key ID %s: OK\n%s\n' % (pkg, keyid, '\n'.join(lines))
+
+
+def main(argv):
+    if not any(a in ('-K', '-Kv', '--checksig') for a in argv):
+        query = any(a == '--query' or re.fullmatch(r'-q[a-zA-Z]*', a) for a in argv)
+        if query and '--nosignature' not in argv:
+            argv = ['--nosignature', *argv]
+        os.execv(RPM, [RPM, *argv])
+    rc, out = run([RPM, *argv])
+    if rc == 0 or ISSUE not in out:
+        sys.stdout.write(out)
+        return rc
+    dbopts, pkgs, i = [], [], 0
+    while i < len(argv):
+        a = argv[i]
+        if a in ('--dbpath', '--root'):
+            dbopts += [a, argv[i + 1]]
+            i += 1
+        elif not a.startswith('-'):
+            pkgs.append(a)
+        i += 1
+    results = [verify(dbopts, p) for p in pkgs]
+    if not pkgs or None in results:
+        sys.stdout.write(out)
+        return rc
+    sys.stdout.write(''.join(results))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

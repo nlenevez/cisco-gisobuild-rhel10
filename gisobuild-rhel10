@@ -1,0 +1,5 @@
+#!/bin/sh
+# Run Cisco gisobuild on RHEL 10 without EPEL: this kit's isoinfo and rpm come first on PATH.
+KIT=$(dirname "$(readlink -f "$0")")
+GISOBUILD=${GISOBUILD:-/opt/gisobuild}
+PATH="$KIT/bin:$PATH" exec python3 "$GISOBUILD/src/gisobuild.py" "$@"

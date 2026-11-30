@@ -1,0 +1,279 @@
+#!/usr/bin/python3
+"""Minimal cdrkit-compatible isoinfo (-d, -f, -l, -x, -R, -J ignored) for hosts without genisoimage."""
+import os
+import stat
+import struct
+import sys
+
+MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
+
+
+class Iso:
+    def __init__(self, path):
+        self.f = open(path, 'rb')
+        self.bs = 2048
+        pvd = None
+        self.boot_catalog = None
+        for sector in range(16, 64):
+            vd = self.read(sector * 2048, 2048)
+            if vd[1:6] != b'CD001':
+                break
+            if vd[0] == 1 and pvd is None:
+                pvd = vd
+            elif vd[0] == 0 and vd[7:30].rstrip(b'\0') == b'EL TORITO SPECIFICATION':
+                self.boot_catalog = struct.unpack('<I', vd[71:75])[0]
+            elif vd[0] == 255:
+                break
+        if pvd is None:
+            sys.exit('isoinfo: no primary volume descriptor')
+        self.pvd = pvd
+        self.bs = struct.unpack('<H', pvd[128:130])[0]
+        self.root = pvd[156:190]
+        self.skip = 0
+        self.rr = False
+        dot = self.records(self.extent(self.root), self.size(self.root))[0]
+        su = self.system_use(dot)
+        if su[:2] == b'SP' and su[4:6] == b'\xbe\xef':
+            self.skip = su[6]
+            self.rr = any(e[0] in (b'RR', b'PX', b'NM', b'ER') for e in self.susp(su))
+
+    def read(self, off, n):
+        self.f.seek(off)
+        return self.f.read(n)
+
+    @staticmethod
+    def extent(rec):
+        return struct.unpack('<I', rec[2:6])[0]
+
+    @staticmethod
+    def size(rec):
+        return struct.unpack('<I', rec[10:14])[0]
+
+    def records(self, extent, size):
+        out = []
+        data = self.read(extent * self.bs, size)
+        for base in range(0, len(data), self.bs):
+            sector = data[base:base + self.bs]
+            i = 0
+            while i < len(sector) and sector[i]:
+                n = sector[i]
+                out.append(sector[i:i + n])
+                i += n
+        return out
+
+    @staticmethod
+    def system_use(rec):
+        nl = rec[32]
+        start = 33 + nl + (0 if nl % 2 else 1)
+        return rec[start:rec[0]]
+
+    def susp(self, su, depth=0):
+        entries = []
+        i = 0
+        while i + 4 <= len(su):
+            sig, n = su[i:i + 2], su[i + 2]
+            if n < 4:
+                break
+            body = su[i + 4:i + n]
+            if sig == b'CE' and depth < 8:
+                blk, off, ln = struct.unpack('<I', body[0:4])[0], struct.unpack('<I', body[8:12])[0], struct.unpack('<I', body[16:20])[0]
+                entries += self.susp(self.read(blk * self.bs + off, ln), depth + 1)
+            elif sig == b'ST':
+                break
+            else:
+                entries.append((sig, body))
+            i += n
+        return entries
+
+    def entry(self, rec):
+        nl = rec[32]
+        raw = rec[33:33 + nl]
+        flags = rec[25]
+        if raw == b'\0':
+            name = '.'
+        elif raw == b'\1':
+            name = '..'
+        else:
+            name = raw.decode('latin-1')
+        mode = stat.S_IFDIR if flags & 2 else stat.S_IFREG
+        nlink, uid, gid = 0, 0, 0
+        link = None
+        if self.rr:
+            nm = b''
+            sl = []
+            su = self.system_use(rec)
+            if self.skip and su[:2] != b'SP':
+                su = su[self.skip:]
+            for sig, body in self.susp(su):
+                if sig == b'NM' and not body[0] & 0x06:
+                    nm += body[1:]
+                elif sig == b'PX':
+                    mode, nlink, uid, gid = (struct.unpack('<I', body[o:o + 4])[0] for o in (0, 8, 16, 24))
+                elif sig == b'SL':
+                    sl.append(body[1:])
+            if nm and name not in ('.', '..'):
+                name = nm.decode('utf-8', 'surrogateescape')
+            if sl:
+                link = symlink_target(sl)
+        return name, flags, mode, nlink, uid, gid, link
+
+    def walk(self):
+        queue = [('/', self.extent(self.root), self.size(self.root))]
+        while queue:
+            path, ext, size = queue.pop(0)
+            listing = []
+            for rec in self.records(ext, size):
+                name, flags, mode, nlink, uid, gid, link = self.entry(rec)
+                listing.append((rec, name, flags, mode, nlink, uid, gid, link))
+                if flags & 2 and name not in ('.', '..'):
+                    queue.append((path + name + '/', self.extent(rec), self.size(rec)))
+            yield path, listing
+
+    def find(self, target):
+        for path, listing in self.walk():
+            for rec, name, flags, *_ in listing:
+                if not flags & 2 and path + name == target:
+                    return rec
+        return None
+
+
+def symlink_target(entries):
+    parts, cur = [], b''
+    for comps in entries:
+        i = 0
+        while i + 2 <= len(comps):
+            cflags, n = comps[i], comps[i + 1]
+            data = comps[i + 2:i + 2 + n]
+            if cflags & 0x02:
+                cur += b'.'
+            elif cflags & 0x04:
+                cur += b'..'
+            elif cflags & 0x08:
+                cur = b''
+                parts.append(b'')
+            else:
+                cur += data
+            if not cflags & 0x01 and not cflags & 0x08:
+                parts.append(cur)
+                cur = b''
+            i += 2 + n
+    target = b'/'.join(parts)
+    if parts and parts[0] == b'' and not target.startswith(b'/'):
+        target = b'/' + target
+    return target.decode('utf-8', 'surrogateescape')
+
+
+def perms(mode):
+    kind = 'd' if stat.S_ISDIR(mode) else 'l' if stat.S_ISLNK(mode) else '-'
+    bits = ''
+    for who in (6, 3, 0):
+        m = (mode >> who) & 7
+        bits += ('r' if m & 4 else '-') + ('w' if m & 2 else '-') + ('x' if m & 1 else '-')
+    return kind + bits
+
+
+def listing_line(iso, rec, name, flags, mode, nlink, uid, gid, link):
+    d = rec[18:25]
+    month = MONTHS[d[1] - 1] if 1 <= d[1] <= 12 else '???'
+    shown = name + ' -> ' + link if link is not None else name + ' '
+    return '%s%4d%5o%5o%16d %s %2d %4d [%7d %02X]  %s' % (
+        perms(mode), nlink, uid, gid, iso.size(rec), month, d[2], d[0] + 1900, iso.extent(rec), flags, shown)
+
+
+def describe(iso):
+    p = iso.pvd
+    s = lambda a, b: p[a:b].decode('latin-1').rstrip(' \0')
+    out = ['CD-ROM is in ISO 9660 format',
+           'System id: ' + s(8, 40), 'Volume id: ' + s(40, 72), 'Volume set id: ' + s(190, 318),
+           'Publisher id: ' + s(318, 446), 'Data preparer id: ' + s(446, 574), 'Application id: ' + s(574, 702),
+           'Copyright File id: ' + s(702, 739), 'Abstract File id: ' + s(739, 776), 'Bibliographic File id: ' + s(776, 813),
+           'Volume set size is: %d' % struct.unpack('<H', p[120:122])[0],
+           'Volume set sequence number is: %d' % struct.unpack('<H', p[124:126])[0],
+           'Logical block size is: %d' % iso.bs,
+           'Volume size is: %d' % struct.unpack('<I', p[80:84])[0]]
+    if iso.boot_catalog is not None:
+        out.append('El Torito VD version 1 found, boot catalog is in sector %d' % iso.boot_catalog)
+    out.append('NO Joliet present')
+    if iso.rr:
+        out.append('Rock Ridge signatures version 1 found')
+    if iso.boot_catalog is not None:
+        out += eltorito(iso)
+    return '\n'.join(out) + '\n'
+
+
+def eltorito(iso):
+    cat = iso.read(iso.boot_catalog * 2048, 64)
+    arch = {0: 'x86', 1: 'PowerPC', 2: 'Mac'}.get(cat[1], 'Unknown Arch')
+    media = {0: 'No Emulation Boot', 1: '1.2meg floppy', 2: '1.44meg floppy', 3: '2.88meg floppy', 4: 'Hard Disk'}
+    e = cat[32:64]
+    lba = struct.unpack('<I', e[8:12])[0]
+    return ['Eltorito validation header:',
+            '    Hid %d' % cat[0],
+            '    Arch %d (%s)' % (cat[1], arch),
+            "    ID '%s'" % cat[4:28].decode('latin-1').rstrip('\0'),
+            '    Key %02X %02X' % (cat[30], cat[31]),
+            '    Eltorito defaultboot header:',
+            '        Bootid %02X (%s)' % (e[0], 'bootable' if e[0] == 0x88 else 'not bootable'),
+            '        Boot media %d (%s)' % (e[1] & 0x0F, media.get(e[1] & 0x0F, 'Unknown boot media')),
+            '        Load segment %d' % struct.unpack('<H', e[2:4])[0],
+            '        Sys type %d' % e[4],
+            '        Nsect %d' % struct.unpack('<H', e[6:8])[0],
+            '        Bootoff %x %d' % (lba, lba)]
+
+
+def main(argv):
+    image, extract, mode = None, None, None
+    rock = False
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == '-i':
+            image, i = argv[i + 1], i + 1
+        elif a == '-x':
+            extract, mode, i = argv[i + 1], 'x', i + 1
+        elif a == '-R':
+            rock = True
+        elif a in ('-l', '-f', '-d'):
+            mode = mode or a[1]
+        elif a in ('-J', '-debug'):
+            pass
+        else:
+            sys.exit('isoinfo: unsupported option ' + a)
+        i += 1
+    if image is None or mode is None:
+        sys.exit('usage: isoinfo -i image [-R] (-d | -f | -l | -x path)')
+    iso = Iso(image)
+    if not rock:
+        iso.rr = iso.rr if mode == 'd' else False
+    out = sys.stdout.buffer
+    if mode == 'd':
+        out.write(describe(iso).encode())
+    elif mode == 'f':
+        for path, listing in iso.walk():
+            for _, name, *_ in listing:
+                if name not in ('.', '..'):
+                    out.write((path + name + '\n').encode('utf-8', 'surrogateescape'))
+    elif mode == 'l':
+        for path, listing in iso.walk():
+            out.write(('\nDirectory listing of %s\n' % path).encode('utf-8', 'surrogateescape'))
+            for entry in listing:
+                out.write((listing_line(iso, *entry) + '\n').encode('utf-8', 'surrogateescape'))
+    else:
+        rec = iso.find(extract)
+        if rec is not None:
+            left, off = iso.size(rec), iso.extent(rec) * iso.bs
+            iso.f.seek(off)
+            while left:
+                chunk = iso.f.read(min(left, 1 << 20))
+                if not chunk:
+                    break
+                out.write(chunk)
+                left -= len(chunk)
+    out.flush()
+
+
+if __name__ == '__main__':
+    try:
+        main(sys.argv[1:])
+    except BrokenPipeError:
+        os._exit(0)
