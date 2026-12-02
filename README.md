@@ -15,6 +15,7 @@ Contents:
 - `bin/isoinfo`: genisoimage-compatible `isoinfo` (`-d -f -l -x -R`)
 - `bin/rpm`: rpm wrapper for Cisco's signatures under rpm-sequoia (rpm#2351)
 - `bin/createrepo_c`: forces gzip metadata
+- `lib/pkglist_check.py`: run by the launcher; warns about `--pkglist` entries that would add nothing (XR7)
 - `wheels/`: `defusedxml` 0.7.1 for offline installs
 - `patches/gisobuild-0388af2-rpm-sequoia-signatures.diff`: alternative to `bin/rpm`: the same signature check inside gisobuild
 - `tests/signature-cases.py`: genuine, tampered, forged, wrong-key and unsigned package cases against the patched check
@@ -111,6 +112,41 @@ the development-key import problem listed under "Not tested".
 Cisco does not take pull requests. The draft issue asking them to fix the
 signing (and, until then, gisobuild) is
 [docs/cisco-issue.md](docs/cisco-issue.md).
+
+### Optional packages: the `--pkglist` check
+
+For XR7 ISOs (8000, NCS 540L, NCS 5700, …), gisobuild adds an optional package
+that is not already in the base ISO only when a `--pkglist` entry matches it. An
+entry is one of:
+
+- an exact `.rpm` filename; or
+- a regex searched against the package's base name. For
+  `xr-k9sec-25.4.2v1.0.0-1.x86_64.rpm` the base name is `xr-k9sec`, with no
+  version and no dots.
+
+How gisobuild treats a bad entry:
+
+- **It matches nothing** (a typo, a bundle name, `xr-cdp-pid`): gisobuild adds
+  nothing for it and **says nothing**. The build succeeds without the package.
+- **It contains a dot but doesn't end in `.rpm`**
+  (`xr-k9sec-25.4.2v1.0.0-1`): gisobuild refuses it and stops.
+
+The launcher checks every entry against the packages gisobuild will read from
+`--repo`, then starts gisobuild unchanged. It reads `--repo` the way gisobuild
+does: every `.rpm` under each folder, plus the RPMs inside `.tar` / `.tgz`
+archives at the top of each folder. It warns about any entry that will add
+nothing, and suggests the base name when it can:
+
+```text
+WARNING (gisobuild-rhel10): these --pkglist entries will not add any package:
+  xr-k9sec-25.4.2v1.0.0-1: gisobuild refuses a name containing '.' and stops; did you mean '^xr-k9sec$'?
+  xr-cdp-pid: matches no package name in --repo, so gisobuild silently adds nothing for it; did you mean '^xr-cdp$'?
+```
+
+Anchor names (`'^xr-k9sec$'`) so a short name doesn't also catch longer ones.
+`--yamlfile` input is checked too. eXR ISOs are not checked: that engine lists
+skipped packages itself. The check only warns. It never changes what gisobuild
+is given or stops a build.
 
 ### The isoinfo replacement
 
